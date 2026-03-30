@@ -10,7 +10,7 @@ import re
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Dict, List, Set
+from typing import Any, Dict, List, Set
 
 try:
     import pymorphy2  # type: ignore
@@ -41,7 +41,7 @@ FILTER_POS = {"CONJ", "PREP", "PRCL", "INTJ", "NUMR"}
 MORPH = pymorphy2.MorphAnalyzer() if pymorphy2 else None
 
 
-def load_vector_index(path: Path) -> dict:
+def load_vector_index(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -150,6 +150,51 @@ def search(
     return results[:top_k]
 
 
+def search_query(
+    index_data: dict[str, Any],
+    query: str,
+    top_k: int = 10,
+    min_score: float = 0.0,
+) -> dict[str, Any]:
+    cache: Dict[str, tuple[str, str | None]] = {}
+    query_terms = normalize_query(query, cache)
+    if not query_terms:
+        return {
+            "query_terms": [],
+            "query_vector": {},
+            "results": [],
+            "message": "Empty query after normalization",
+        }
+
+    documents = index_data.get("documents", {})
+    postings = index_data.get("postings", {})
+    raw_idf = index_data.get("idf", {})
+    idf_by_term = {term: float(value) for term, value in raw_idf.items()}
+
+    query_vector = build_query_vector(query_terms, idf_by_term)
+    if not query_vector:
+        return {
+            "query_terms": query_terms,
+            "query_vector": {},
+            "results": [],
+            "message": "No query lemmas were found in the index.",
+        }
+
+    results = search(
+        query_vector=query_vector,
+        documents=documents,
+        postings=postings,
+        top_k=top_k,
+        min_score=min_score,
+    )
+    return {
+        "query_terms": query_terms,
+        "query_vector": query_vector,
+        "results": results,
+        "message": "",
+    }
+
+
 def print_results(results: List[dict]) -> None:
     if not results:
         print("No documents matched the query.")
@@ -180,7 +225,7 @@ def main() -> int:
     parser.add_argument(
         "--top-k",
         type=int,
-        default=5,
+        default=10,
         help="How many results to print",
     )
     parser.add_argument(
@@ -202,31 +247,21 @@ def main() -> int:
         print("Enter query:")
         query = sys.stdin.readline().strip()
 
-    cache: Dict[str, tuple[str, str | None]] = {}
-    query_terms = normalize_query(query, cache)
-    if not query_terms:
-        print("Empty query after normalization", file=sys.stderr)
-        return 1
-
     index_data = load_vector_index(index_path)
-    documents = index_data.get("documents", {})
-    postings = index_data.get("postings", {})
-    raw_idf = index_data.get("idf", {})
-    idf_by_term = {term: float(value) for term, value in raw_idf.items()}
-
-    query_vector = build_query_vector(query_terms, idf_by_term)
-    if not query_vector:
-        print("No query lemmas were found in the index.")
-        return 0
-
-    results = search(
-        query_vector=query_vector,
-        documents=documents,
-        postings=postings,
+    payload = search_query(
+        index_data=index_data,
+        query=query,
         top_k=args.top_k,
         min_score=args.min_score,
     )
-    print_results(results)
+    if payload["message"] == "Empty query after normalization":
+        print(payload["message"], file=sys.stderr)
+        return 1
+    if payload["message"] and not payload["results"]:
+        print(payload["message"])
+        return 0
+
+    print_results(payload["results"])
     return 0
 
 
